@@ -5,6 +5,14 @@
     <div class="mb-8 text-center">
         <p class="text-sm uppercase tracking-[0.35em] text-stone-400 dark:text-stone-500">Match report</p>
         <h1 class="mt-2 text-4xl font-black uppercase">Results</h1>
+        <div class="mt-4">
+            <a href="{{ route('lobby') }}" class="inline-flex items-center gap-2 rounded-full border border-white/10 dark:border-white/20 bg-white/5 dark:bg-black/20 px-4 py-2 text-sm hover:bg-white/10 dark:hover:bg-white/10 transition-colors">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path>
+                </svg>
+                Back to Lobby
+            </a>
+        </div>
     </div>
 
     <div class="mb-6 rounded-3xl border border-white/10 dark:border-white/20 bg-white/5 dark:bg-black/20 p-6 shadow-lg shadow-black/20 dark:shadow-white/10">

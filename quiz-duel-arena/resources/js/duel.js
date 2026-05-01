@@ -29,8 +29,39 @@ if (app) {
     let pollHandle = null;
     let pendingSubmission = false;
     let wsConnected = false;
-    // Prevents WS event + poll tick from both calling renderQuestion simultaneously
-    let renderPending = false;
+    // Performance optimization: Debounce rapid state changes
+    let stateUpdateTimeout = null;
+    const debouncedRenderQuestion = (nextState) => {
+        if (stateUpdateTimeout) {
+            clearTimeout(stateUpdateTimeout);
+        }
+
+        stateUpdateTimeout = setTimeout(() => {
+            renderQuestion(nextState);
+            stateUpdateTimeout = null;
+        }, 16); // ~60fps debounce
+    };
+
+    // Memory management: Clean up on page unload
+    window.addEventListener('beforeunload', () => {
+        if (pollHandle) {
+            clearInterval(pollHandle);
+        }
+        if (stateUpdateTimeout) {
+            clearTimeout(stateUpdateTimeout);
+        }
+
+        // Clean up audio pool
+        Object.values(audioPool).forEach(pool => {
+            pool.forEach(audio => {
+                audio.pause();
+                audio.src = '';
+            });
+        });
+
+        // Clean up button pool
+        buttonPool.length = 0;
+    });
     // Track previous render values to skip no-op DOM writes
     let lastHp1 = null;
     let lastHp2 = null;
@@ -50,14 +81,20 @@ if (app) {
         question: '/sounds/question.mp3',
         victory: '/sounds/victory.mp3',
         defeat: '/sounds/defeat.mp3',
-        damage: '/sounds/incorrect.mp3', // Reuse incorrect sound for damage
-        time_warning: '/sounds/countdown.mp3', // Reuse countdown for time warning
     };
-    const sounds = {};
+
+    // Object pool for audio elements to reduce GC pressure
+    const audioPool = {};
+    const maxPoolSize = 3; // Limit pool size to prevent memory bloat
+
     for (const [key, path] of Object.entries(soundPaths)) {
-        const audio = new Audio(path);
-        audio.preload = 'auto';
-        sounds[key] = audio;
+        audioPool[key] = [];
+        for (let i = 0; i < maxPoolSize; i++) {
+            const audio = new Audio(path);
+            audio.preload = 'auto';
+            audio.volume = 0.8; // Default volume
+            audioPool[key].push(audio);
+        }
     }
 
     // Unlock audio on first user interaction (required by browser autoplay policy)
@@ -65,14 +102,19 @@ if (app) {
     const unlockAudio = () => {
         if (audioUnlocked) return;
         audioUnlocked = true;
-        Object.values(sounds).forEach((audio) => {
-            audio.volume = 0;
-            audio.play().then(() => {
-                audio.pause();
-                audio.currentTime = 0;
-                audio.volume = 1;
-            }).catch(() => {});
+
+        // Unlock all audio instances in the pool
+        Object.values(audioPool).forEach(pool => {
+            pool.forEach(audio => {
+                audio.volume = 0;
+                audio.play().then(() => {
+                    audio.pause();
+                    audio.currentTime = 0;
+                    audio.volume = 0.8;
+                }).catch(() => {});
+            });
         });
+
         document.removeEventListener('click', unlockAudio);
         document.removeEventListener('keydown', unlockAudio);
         document.removeEventListener('touchstart', unlockAudio);
@@ -81,17 +123,30 @@ if (app) {
     document.addEventListener('keydown', unlockAudio);
     document.addEventListener('touchstart', unlockAudio);
 
-    // Play a sound by name; resets if already playing to prevent overlap
+    // Optimized sound playing with object pooling
     const playSound = (name) => {
-        if (!window.soundEnabled) return;
-        const audio = sounds[name];
-        if (!audio) return;
-        if (!audio.paused) {
-            audio.pause();
-            audio.currentTime = 0;
+        if (!window.soundEnabled || !audioPool[name]) return;
+
+        // Find an available audio instance from the pool
+        const pool = audioPool[name];
+        let audio = pool.find(a => a.paused || a.ended);
+
+        if (!audio) {
+            // If no available instance, use the first one (will interrupt if playing)
+            audio = pool[0];
+            if (!audio.paused) {
+                audio.pause();
+                audio.currentTime = 0;
+            }
         }
+
+        // Apply current volume setting
+        audio.volume = (window.volumeLevel || 80) / 100;
+
         audio.currentTime = 0;
-        audio.play().catch(() => {});
+        audio.play().catch(() => {
+            // Silently handle play failures (e.g., browser restrictions)
+        });
     };
 
 
@@ -101,13 +156,13 @@ if (app) {
         lastPresenceCount = count;
 
         if (count > 1) {
-            presenceBadge.textContent = 'Opponent online';
-            presenceBadge.className = 'rounded-full border border-emerald-400/30 bg-emerald-400/10 px-3 py-1 text-emerald-200';
+            scheduleDOMUpdate(presenceBadge, 'textContent', 'Opponent online');
+            scheduleDOMUpdate(presenceBadge, 'className', 'rounded-full border border-emerald-400/30 bg-emerald-400/10 px-3 py-1 text-emerald-200');
             return;
         }
 
-        presenceBadge.textContent = 'Opponent offline';
-        presenceBadge.className = 'rounded-full border border-white/10 bg-white/5 px-3 py-1 text-stone-300';
+        scheduleDOMUpdate(presenceBadge, 'textContent', 'Opponent offline');
+        scheduleDOMUpdate(presenceBadge, 'className', 'rounded-full border border-white/10 bg-white/5 px-3 py-1 text-stone-300');
     };
 
     const setFeedback = (message, tone = 'neutral') => {
@@ -116,16 +171,16 @@ if (app) {
         lastFeedbackMessage = message;
         lastFeedbackTone = tone;
 
-        feedback.textContent = message || '';
-        feedback.className = 'mt-4 text-center font-semibold';
-
+        scheduleDOMUpdate(feedback, 'textContent', message || '');
+        let className = 'mt-4 text-center font-semibold';
         if (tone === 'success') {
-            feedback.classList.add('text-emerald-300');
+            className += ' text-emerald-300';
         } else if (tone === 'error') {
-            feedback.classList.add('text-red-300');
+            className += ' text-red-300';
         } else {
-            feedback.classList.add('text-stone-300');
+            className += ' text-stone-300';
         }
+        scheduleDOMUpdate(feedback, 'className', className);
     };
 
     // ── Disconnect helpers ─────────────────────────────────────────────
@@ -175,29 +230,89 @@ if (app) {
 
     // ── Render helpers ─────────────────────────────────────────────────
 
+    // Use requestAnimationFrame for batched DOM updates to prevent layout thrashing
+    let renderFrameRequested = false;
+    const scheduledUpdates = new Map();
+
+    const scheduleDOMUpdate = (element, property, value) => {
+        if (!scheduledUpdates.has(element)) {
+            scheduledUpdates.set(element, new Map());
+        }
+        scheduledUpdates.get(element).set(property, value);
+
+        if (!renderFrameRequested) {
+            renderFrameRequested = true;
+            requestAnimationFrame(() => {
+                // Batch all scheduled updates in a single frame
+                for (const [elem, updates] of scheduledUpdates) {
+                    for (const [prop, val] of updates) {
+                        if (prop === 'textContent') {
+                            elem.textContent = val;
+                        } else if (prop === 'className') {
+                            elem.className = val;
+                        } else if (prop.startsWith('style.')) {
+                            const styleProp = prop.substring(6);
+                            elem.style[styleProp] = val;
+                        } else {
+                            elem[prop] = val;
+                        }
+                    }
+                }
+                scheduledUpdates.clear();
+                renderFrameRequested = false;
+            });
+        }
+    };
+
     const renderBars = (room) => {
         // Only write to the DOM when values actually change — avoids layout thrash on every poll tick
         if (room.playerOne.hp !== lastHp1) {
             lastHp1 = room.playerOne.hp;
-            hp1.textContent = room.playerOne.hp;
-            hpBar1.style.width = `${room.playerOne.hp}%`;
+            scheduleDOMUpdate(hp1, 'textContent', room.playerOne.hp);
+            scheduleDOMUpdate(hpBar1, 'style.width', `${room.playerOne.hp}%`);
         }
         if (room.playerTwo.hp !== lastHp2) {
             lastHp2 = room.playerTwo.hp;
-            hp2.textContent = room.playerTwo.hp;
-            hpBar2.style.width = `${room.playerTwo.hp}%`;
+            scheduleDOMUpdate(hp2, 'textContent', room.playerTwo.hp);
+            scheduleDOMUpdate(hpBar2, 'style.width', `${room.playerTwo.hp}%`);
         }
     };
 
+    // Object pool for choice buttons to reduce DOM creation overhead
+    const buttonPool = [];
+    const maxButtonPoolSize = 10;
+
     const createChoiceButton = (choice) => {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'rounded-2xl border border-white/10 bg-black/20 px-4 py-3 text-left hover:bg-white/10';
+        // Try to reuse a button from the pool
+        let button = buttonPool.pop();
+
+        if (!button) {
+            // Create new button if pool is empty
+            button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'rounded-2xl border border-white/10 bg-black/20 px-4 py-3 text-left hover:bg-white/10';
+        }
+
+        // Reset button state
         button.textContent = choice;
         button.disabled = pendingSubmission || !state?.canAnswer;
-        button.addEventListener('click', () => submitAnswer(choice));
 
-        return button;
+        // Remove existing event listeners to prevent duplicates
+        const newButton = button.cloneNode(true);
+        newButton.addEventListener('click', () => submitAnswer(choice));
+
+        return newButton;
+    };
+
+    // Return buttons to pool when they're no longer needed
+    const returnButtonToPool = (button) => {
+        if (buttonPool.length < maxButtonPoolSize) {
+            // Clean up the button before pooling
+            button.textContent = '';
+            button.disabled = false;
+            button.removeEventListener('click', button.click);
+            buttonPool.push(button);
+        }
     };
 
     const renderQuestion = (nextState) => {
@@ -248,25 +363,51 @@ if (app) {
         if (questionChanged) {
             currentQuestionStartedAt = Date.now();
             playSound('question');
+
             // Only rebuild question DOM when question actually changes — avoids reflow on every poll tick
             lastRenderedQuestionId = question.id;
             questionBox.classList.remove('hidden');
-            questionBox.innerHTML = `
-                <div class="text-xs uppercase tracking-[0.25em] text-stone-400">${question.type.replace('_', ' ')}</div>
-                <div class="mt-3 text-2xl font-bold">${question.question}</div>
-            `;
+
+            // Use more efficient DOM manipulation
+            const questionType = questionBox.querySelector('.question-type');
+            const questionText = questionBox.querySelector('.question-text');
+
+            if (!questionType) {
+                questionBox.innerHTML = `
+                    <div class="question-type text-xs uppercase tracking-[0.25em] text-stone-400">${question.type.replace('_', ' ')}</div>
+                    <div class="question-text mt-3 text-2xl font-bold">${question.question}</div>
+                `;
+            } else {
+                questionType.textContent = question.type.replace('_', ' ');
+                questionText.textContent = question.question;
+            }
 
             const isMultipleChoice = Array.isArray(question.choices) && question.choices.length > 0;
-            // replaceChildren() is faster than innerHTML='' — avoids full serialization pass
-            choiceButtons.replaceChildren();
 
             if (isMultipleChoice) {
                 choiceButtons.classList.remove('hidden');
                 answerForm.classList.add('hidden');
-                const fragment = document.createDocumentFragment();
-                question.choices.forEach((choice) => fragment.appendChild(createChoiceButton(choice)));
-                // Batch-append all buttons in one DOM operation
-                choiceButtons.appendChild(fragment);
+
+                // Reuse existing buttons when possible to reduce DOM operations
+                const existingButtons = choiceButtons.querySelectorAll('button');
+                const neededButtons = question.choices.length;
+
+                // Remove excess buttons
+                for (let i = existingButtons.length - 1; i >= neededButtons; i--) {
+                    existingButtons[i].remove();
+                }
+
+                // Update existing buttons or create new ones
+                question.choices.forEach((choice, index) => {
+                    let button = existingButtons[index];
+                    if (!button) {
+                        button = createChoiceButton(choice);
+                        choiceButtons.appendChild(button);
+                    } else {
+                        button.textContent = choice;
+                        button.disabled = pendingSubmission || !nextState.canAnswer;
+                    }
+                });
             } else {
                 choiceButtons.classList.add('hidden');
                 answerForm.classList.remove('hidden');
@@ -378,6 +519,9 @@ if (app) {
     const startPolling = () => {
         if (pollHandle) window.clearInterval(pollHandle);
 
+        // Use shorter polling interval when WebSocket is connected for faster updates
+        const pollInterval = wsConnected ? 1000 : 500;
+
         pollHandle = window.setInterval(async () => {
             // Skip if a submission or another render is already in flight
             if (pendingSubmission || renderPending) return;
@@ -385,13 +529,13 @@ if (app) {
             try {
                 renderPending = true;
                 const nextState = await loadState();
-                renderQuestion(nextState);
+                debouncedRenderQuestion(nextState);
             } catch (error) {
                 // silently retry on next tick
             } finally {
                 renderPending = false;
             }
-        }, 2000);
+        }, pollInterval);
     };
 
     const stopPolling = () => {
@@ -410,9 +554,11 @@ if (app) {
             return;
         }
 
+        // Prevent multiple connection attempts
+        if (wsConnected) return;
+
         wsConnected = true;
         stopPolling();
-        // No sync badge
 
         // Bind Pusher connection state changes only once — rebinding on every
         // reconnect stacks duplicate listeners and causes a memory leak
@@ -423,7 +569,10 @@ if (app) {
                 if (current === 'connected') {
                     handleReconnect();
                 } else if (current === 'unavailable' || current === 'failed' || current === 'disconnected') {
+                    wsConnected = false;
                     handleDisconnect();
+                    // Restart polling with shorter interval when disconnected
+                    startPolling();
                 }
             });
         }
@@ -457,7 +606,7 @@ if (app) {
                 try {
                     renderPending = true;
                     const nextState = await loadState();
-                    renderQuestion(nextState);
+                    debouncedRenderQuestion(nextState);
                 } catch (error) {
                     setFeedback('Sync lost. Falling back to polling.', 'error');
                     handleDisconnect();
@@ -472,22 +621,35 @@ if (app) {
 
     // ── Init ───────────────────────────────────────────────────────────
 
-    // Pre-quiz countdown timer
+    // Pre-quiz countdown timer with requestAnimationFrame for smooth updates
     const startPreQuizCountdown = (onComplete) => {
         let seconds = 3;
+        let lastUpdate = Date.now();
         countdown.textContent = `Starting in ${seconds}...`;
         // Play once at start — let the sound run its natural duration
         playSound('countdown');
-        const interval = setInterval(() => {
-            seconds--;
-            if (seconds > 0) {
-                countdown.textContent = `Starting in ${seconds}...`;
+
+        const updateCountdown = () => {
+            const now = Date.now();
+            const elapsed = now - lastUpdate;
+
+            if (elapsed >= 1000) { // Update every second
+                seconds--;
+                lastUpdate = now;
+
+                if (seconds > 0) {
+                    countdown.textContent = `Starting in ${seconds}...`;
+                    requestAnimationFrame(updateCountdown);
+                } else {
+                    countdown.textContent = 'Go!';
+                    setTimeout(onComplete, 500);
+                }
             } else {
-                clearInterval(interval);
-                countdown.textContent = 'Go!';
-                setTimeout(onComplete, 500);
+                requestAnimationFrame(updateCountdown);
             }
-        }, 1000);
+        };
+
+        requestAnimationFrame(updateCountdown);
     };
 
     // Initial load with countdown
