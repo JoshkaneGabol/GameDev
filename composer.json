@@ -1,0 +1,16 @@
+{
+    "name": "joshkane/game-dev",
+    "description": "My game development project",
+    "autoload": {
+        "psr-4": {
+            "Joshkane\\GameDev\\": "src/"
+        }
+    },
+    "authors": [
+        {
+            "name": "joshkanee",
+            "email": "joshkanevangabolr@email.com"
+        }
+    ],
+    "require": {}
+}
