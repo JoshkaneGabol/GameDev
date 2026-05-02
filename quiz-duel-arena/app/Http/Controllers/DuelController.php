@@ -11,6 +11,7 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 
@@ -47,7 +48,12 @@ class DuelController extends Controller
         $room = Room::where('code', $roomCode)->firstOrFail();
         $user = $this->authorizeParticipant($room);
 
-        return response()->json($this->buildStatePayload($room->fresh(), $user));
+        // Optimized: Cache state for 1 second to reduce database queries during polling
+        $state = Cache::remember("room:{$roomCode}:state", 1, function () use ($room, $user) {
+            return $this->buildStatePayload($room, $user);
+        });
+
+        return response()->json($state);
     }
 
     public function answer(Request $request, string $roomCode, int $questionId): JsonResponse
@@ -134,17 +140,32 @@ class DuelController extends Controller
 
     private function buildStatePayload(Room $room, User $user): array
     {
-        $room->loadMissing(['playerOne', 'playerTwo', 'winner']);
+        // Optimized: Eager load relationships in a single query
+        $room->load(['playerOne', 'playerTwo', 'winner']);
 
         $question = null;
+        $myAnswer = null;
+        $totalQuestions = 0;
+
         if ($room->current_question_id) {
-            $question = GameQuestion::with('answers')
-                ->where('room_id', $room->id)
-                ->find($room->current_question_id);
+            // Single query with eager loading for answers
+            $question = GameQuestion::with(['answers' => function ($query) use ($user) {
+                $query->select('id', 'game_question_id', 'user_id', 'answer_text', 'is_correct');
+            }])->where('room_id', $room->id)->find($room->current_question_id);
+
+            // Find current user's answer efficiently
+            foreach ($question->answers as $answer) {
+                if ($answer->user_id === $user->id) {
+                    $myAnswer = $answer;
+                    break;
+                }
+            }
         }
 
-        $myAnswer = $question?->answers->firstWhere('user_id', $user->id);
-        $totalQuestions = $room->questions()->count();
+        // Optimized: Use cached count or single query
+        $totalQuestions = Cache::remember("room:{$room->id}:question_count", 5, function () use ($room) {
+            return $room->questions()->count();
+        });
 
         return [
             'status' => $room->status,

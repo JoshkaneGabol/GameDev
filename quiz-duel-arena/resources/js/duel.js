@@ -29,6 +29,7 @@ if (app) {
     let pollHandle = null;
     let pendingSubmission = false;
     let wsConnected = false;
+    let renderPending = false;
     // Performance optimization: Debounce rapid state changes
     let stateUpdateTimeout = null;
     const debouncedRenderQuestion = (nextState) => {
@@ -438,18 +439,31 @@ if (app) {
     // ── Network ────────────────────────────────────────────────────────
 
     const loadState = async () => {
-        const response = await fetch(stateUrl, {
-            headers: {
-                Accept: 'application/json',
-                'X-Requested-With': 'XMLHttpRequest',
-            },
-        });
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 5000); // 5s timeout
+        
+        try {
+            const response = await fetch(stateUrl, {
+                headers: {
+                    Accept: 'application/json',
+                    'X-Requested-With': 'XMLHttpRequest',
+                },
+                signal: controller.signal,
+            });
+            clearTimeout(timeoutId);
 
-        if (!response.ok) {
-            throw new Error('Unable to load duel state.');
+            if (!response.ok) {
+                throw new Error('Unable to load duel state.');
+            }
+
+            return response.json();
+        } catch (error) {
+            clearTimeout(timeoutId);
+            if (error.name === 'AbortError') {
+                throw new Error('State request timed out.');
+            }
+            throw error;
         }
-
-        return response.json();
     };
 
     const submitAnswer = async (answer) => {
@@ -459,6 +473,13 @@ if (app) {
 
         pendingSubmission = true;
         setFeedback('Submitting answer...', 'neutral');
+
+        // Optimistic UI: Disable input immediately for better perceived performance
+        if (answerInput) answerInput.disabled = true;
+        if (submitBtn) submitBtn.disabled = true;
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout
 
         try {
             const response = await fetch(answerUrlTemplate.replace('__QUESTION__', String(state.currentQuestion.id)), {
@@ -473,13 +494,18 @@ if (app) {
                     answer,
                     response_ms: Date.now() - currentQuestionStartedAt,
                 }),
+                signal: controller.signal,
             });
+            clearTimeout(timeoutId);
 
             const payload = await response.json();
 
             if (!response.ok || payload.result?.error) {
                 setFeedback(payload.result?.error || 'Unable to submit answer.', 'error');
                 playSound('incorrect');
+                // Re-enable input on error so user can retry
+                if (answerInput) answerInput.disabled = false;
+                if (submitBtn) submitBtn.disabled = false;
                 return;
             }
 
@@ -495,8 +521,16 @@ if (app) {
 
             renderQuestion(payload.state);
         } catch (error) {
-            setFeedback('Submission failed. Try again.', 'error');
+            clearTimeout(timeoutId);
+            if (error.name === 'AbortError') {
+                setFeedback('Request timed out. Please try again.', 'error');
+            } else {
+                setFeedback('Submission failed. Try again.', 'error');
+            }
             playSound('incorrect');
+            // Re-enable input on error
+            if (answerInput) answerInput.disabled = false;
+            if (submitBtn) submitBtn.disabled = false;
         } finally {
             pendingSubmission = false;
         }
@@ -519,7 +553,8 @@ if (app) {
     const startPolling = () => {
         if (pollHandle) window.clearInterval(pollHandle);
 
-        // Use shorter polling interval when WebSocket is connected for faster updates
+        // Optimized: Use adaptive polling based on connection state
+        // WebSocket connected: 1000ms, Disconnecting: 500ms for faster recovery
         const pollInterval = wsConnected ? 1000 : 500;
 
         pollHandle = window.setInterval(async () => {
@@ -529,7 +564,14 @@ if (app) {
             try {
                 renderPending = true;
                 const nextState = await loadState();
-                debouncedRenderQuestion(nextState);
+                
+                // Only render if state actually changed
+                if (nextState && (!state || 
+                    nextState.currentQuestion?.id !== state?.currentQuestion?.id ||
+                    nextState.room?.playerOne?.hp !== state?.room?.playerOne?.hp ||
+                    nextState.room?.playerTwo?.hp !== state?.room?.playerTwo?.hp)) {
+                    debouncedRenderQuestion(nextState);
+                }
             } catch (error) {
                 // silently retry on next tick
             } finally {

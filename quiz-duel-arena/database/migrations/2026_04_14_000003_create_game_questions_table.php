@@ -19,6 +19,9 @@ return new class extends Migration {
             $table->timestamps();
 
             $table->foreign('room_id')->references('id')->on('rooms')->onDelete('cascade');
+
+            // Index for ordering queries
+            $table->index(['room_id', 'order_no']);
         });
     }
 

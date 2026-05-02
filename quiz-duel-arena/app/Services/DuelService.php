@@ -23,17 +23,24 @@ class DuelService
                 return ['error' => 'This question is no longer active.'];
             }
 
-            $questionAnswers = GameAnswer::query()
+            // Optimized: Use exists() instead of get() for faster existence check
+            $alreadyAnswered = GameAnswer::query()
                 ->where('game_question_id', $question->id)
-                ->lockForUpdate()
-                ->get();
+                ->where('user_id', $user->id)
+                ->exists();
 
-            if ($questionAnswers->contains('user_id', $user->id)) {
+            if ($alreadyAnswered) {
                 return ['error' => 'You have already answered this question.'];
             }
 
+            // Optimized: Use count() instead of get() to reduce memory usage
+            $answerCount = GameAnswer::query()
+                ->where('game_question_id', $question->id)
+                ->lockForUpdate()
+                ->count();
+
             $isCorrect = $this->normalize($answerText) === $this->normalize($question->correct_answer);
-            $answeredFirst = $questionAnswers->isEmpty();
+            $answeredFirst = $answerCount === 0;
             $damage = 0;
             $stun = false;
 

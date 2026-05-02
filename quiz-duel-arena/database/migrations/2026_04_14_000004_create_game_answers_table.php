@@ -21,6 +21,10 @@ return new class extends Migration {
             $table->foreign('room_id')->references('id')->on('rooms')->onDelete('cascade');
             $table->foreign('game_question_id')->references('id')->on('game_questions')->onDelete('cascade');
             $table->foreign('user_id')->references('id')->on('users');
+
+            // Optimized indexes for frequent queries
+            $table->index(['game_question_id', 'user_id']);
+            $table->index(['game_question_id', 'created_at']);
         });
     }
 
